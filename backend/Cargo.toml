@@ -1,6 +1,24 @@
 [package]
-name = "backend"
+name = "territory-conquest"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "territory_conquest"
+path = "src/lib.rs"
+
 [dependencies]
+axum = { version = "0.8", features = ["ws", "macros"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+neo4rs = "0.8"
+redis = { version = "0.27", features = ["tokio-comp", "aio"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+rand = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1"
+thiserror = "2"
