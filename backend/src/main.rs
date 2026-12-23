@@ -8,7 +8,8 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing_subscriber::EnvFilter;
 
 use territory_conquest::{
-    config::AppConfig, error::AppError, models::HealthResponse, state::AppState,
+    config::AppConfig, error::AppError, models::HealthResponse, redis::lobby_repo,
+    routes::lobby_routes, state::AppState,
 };
 
 #[tokio::main]
@@ -37,10 +38,14 @@ async fn main() -> anyhow::Result<()> {
 
     let redis_client =
         redis::Client::open(config.redis_url.as_str()).context("Failed to create Redis client")?;
-    let redis = redis_client
+    let mut redis = redis_client
         .get_multiplexed_async_connection()
         .await
         .context("Failed to connect to Redis")?;
+
+    lobby_repo::ensure_default_presets(&mut redis)
+        .await
+        .context("Failed to seed default presets in Redis")?;
 
     let (events_tx, _) = broadcast::channel::<String>(512);
 
@@ -59,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
 
     let app = Router::new()
         .route("/api/health", get(health_handler))
+        .merge(lobby_routes::router())
         .layer(cors)
         .with_state(state);
 

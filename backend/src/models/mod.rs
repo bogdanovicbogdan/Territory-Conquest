@@ -1,3 +1,5 @@
+pub mod lobby;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
