@@ -8,8 +8,12 @@ use tower_http::cors::{Any, CorsLayer};
 use tracing_subscriber::EnvFilter;
 
 use territory_conquest::{
-    config::AppConfig, error::AppError, models::HealthResponse, redis::lobby_repo,
-    routes::lobby_routes, state::AppState,
+    config::AppConfig,
+    error::AppError,
+    models::HealthResponse,
+    redis::lobby_repo,
+    routes::{game_routes, lobby_routes},
+    state::AppState,
 };
 
 #[tokio::main]
@@ -65,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
     let app = Router::new()
         .route("/api/health", get(health_handler))
         .merge(lobby_routes::router())
+        .merge(game_routes::router())
         .layer(cors)
         .with_state(state);
 

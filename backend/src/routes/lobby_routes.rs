@@ -14,6 +14,7 @@ use crate::{
         PlayerProfile, SetActivePresetRequest, UpdatePlayerRequest, UpsertPresetRequest,
     },
     redis::lobby_repo,
+    services::match_service,
     state::AppState,
 };
 
@@ -31,6 +32,8 @@ pub fn router() -> Router<Arc<AppState>> {
             axum::routing::put(update_preset).delete(delete_preset),
         )
         .route("/api/lobby/active-preset", post(set_active_preset))
+        .route("/api/lobby/start", post(start_match))
+        .route("/api/lobby/reset", post(reset_match))
 }
 
 async fn get_lobby_state(
@@ -124,5 +127,15 @@ async fn set_active_preset(
 ) -> Result<Json<MatchStateDto>, AppError> {
     let mut conn = state.redis.clone();
     let match_state = lobby_repo::set_active_preset(&mut conn, &req.preset_id).await?;
+    Ok(Json(match_state))
+}
+
+async fn start_match(State(state): State<Arc<AppState>>) -> Result<Json<MatchStateDto>, AppError> {
+    let match_state = match_service::start_match(&state).await?;
+    Ok(Json(match_state))
+}
+
+async fn reset_match(State(state): State<Arc<AppState>>) -> Result<Json<MatchStateDto>, AppError> {
+    let match_state = match_service::reset_match(&state).await?;
     Ok(Json(match_state))
 }

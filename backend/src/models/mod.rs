@@ -1,4 +1,5 @@
 pub mod lobby;
+pub mod map;
 
 use serde::{Deserialize, Serialize};
 
