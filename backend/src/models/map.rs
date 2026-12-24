@@ -86,3 +86,41 @@ pub struct DemolishResponse {
     pub removed_kind: String,
     pub troops: i64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttackRequest {
+    pub from_id: String,
+    pub to_id: String,
+    pub troops: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttackAcceptedResponse {
+    pub battle_id: String,
+    pub from_id: String,
+    pub to_id: String,
+    pub sent_troops: i64,
+    pub duration_ms: u64,
+    pub broke_shield: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MatchLeaderboardEntry {
+    pub player_id: String,
+    pub username: String,
+    pub color: String,
+    pub slot: String,
+    pub fields_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalLeaderboardEntry {
+    pub username: String,
+    pub capitals_captured: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaderboardResponse {
+    pub match_fields: Vec<MatchLeaderboardEntry>,
+    pub global_capitals: Vec<GlobalLeaderboardEntry>,
+}

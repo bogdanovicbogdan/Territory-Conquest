@@ -3,18 +3,23 @@ use std::sync::Arc;
 use axum::{
     Json, Router,
     extract::State,
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use redis::AsyncCommands;
 
 use crate::{
     error::AppError,
-    models::map::{
-        BuildRequest, BuildResponse, DemolishRequest, DemolishResponse, GameMapSnapshot,
+    models::{
+        events::GameEvent,
+        map::{
+            AttackAcceptedResponse, AttackRequest, BuildRequest, BuildResponse, DemolishRequest,
+            DemolishResponse, GameMapSnapshot, LeaderboardResponse,
+        },
     },
     neo4j::map_repo,
-    redis::lobby_repo,
+    redis::{game_state, lobby_repo, pubsub},
+    services::combat_service,
     state::AppState,
 };
 
@@ -23,6 +28,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/game/map", get(get_map))
         .route("/api/game/build", post(build_handler))
         .route("/api/game/demolish", post(demolish_handler))
+        .route("/api/game/attack", post(attack_handler))
+        .route("/api/game/leaderboard", get(leaderboard_handler))
 }
 
 async fn get_map(State(state): State<Arc<AppState>>) -> Result<Json<GameMapSnapshot>, AppError> {
@@ -58,6 +65,17 @@ async fn build_handler(
     }
 
     let res = map_repo::build_building(&state.neo4j, &player.id, &req.field_id, &req.kind).await?;
+    let _ = pubsub::publish_event(
+        &mut conn,
+        GameEvent::BuildingConstructed {
+            field_id: res.field_id.clone(),
+            player_id: player.id.clone(),
+            player_name: player.username.clone(),
+            kind: res.building.kind.clone(),
+            remaining_troops: res.remaining_troops,
+        },
+    )
+    .await;
     Ok(Json(res))
 }
 
@@ -87,5 +105,35 @@ async fn demolish_handler(
     }
 
     let res = map_repo::demolish_building(&state.neo4j, &player.id, &req.field_id).await?;
+    let _ = pubsub::publish_event(
+        &mut conn,
+        GameEvent::BuildingDemolished {
+            field_id: res.field_id.clone(),
+            player_id: player.id.clone(),
+            player_name: player.username.clone(),
+            kind: res.removed_kind.clone(),
+            troops: res.troops,
+        },
+    )
+    .await;
     Ok(Json(res))
+}
+
+async fn attack_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<AttackRequest>,
+) -> Result<(StatusCode, Json<AttackAcceptedResponse>), AppError> {
+    let mut conn = state.redis.clone();
+    let player = lobby_repo::authenticate_player(&headers, &mut conn).await?;
+    let res = combat_service::launch_attack(state, player, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
+async fn leaderboard_handler(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<LeaderboardResponse>, AppError> {
+    let mut conn = state.redis.clone();
+    let lb = game_state::get_leaderboards(&mut conn, &state.neo4j).await?;
+    Ok(Json(lb))
 }

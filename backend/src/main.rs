@@ -11,8 +11,8 @@ use territory_conquest::{
     config::AppConfig,
     error::AppError,
     models::HealthResponse,
-    redis::lobby_repo,
-    routes::{game_routes, lobby_routes},
+    redis::{lobby_repo, pubsub},
+    routes::{game_routes, lobby_routes, ws},
     state::AppState,
 };
 
@@ -52,6 +52,7 @@ async fn main() -> anyhow::Result<()> {
         .context("Failed to seed default presets in Redis")?;
 
     let (events_tx, _) = broadcast::channel::<String>(512);
+    pubsub::start_pubsub_listener(redis_client.clone(), events_tx.clone());
 
     let state = Arc::new(AppState {
         neo4j,
@@ -70,6 +71,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/health", get(health_handler))
         .merge(lobby_routes::router())
         .merge(game_routes::router())
+        .merge(ws::router())
         .layer(cors)
         .with_state(state);
 

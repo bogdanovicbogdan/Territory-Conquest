@@ -9,11 +9,14 @@ use axum::{
 
 use crate::{
     error::AppError,
-    models::lobby::{
-        GamePreset, JoinLobbyRequest, JoinLobbyResponse, LobbyStateResponse, MatchStateDto,
-        PlayerProfile, SetActivePresetRequest, UpdatePlayerRequest, UpsertPresetRequest,
+    models::{
+        events::GameEvent,
+        lobby::{
+            GamePreset, JoinLobbyRequest, JoinLobbyResponse, LobbyStateResponse, MatchStateDto,
+            PlayerProfile, SetActivePresetRequest, UpdatePlayerRequest, UpsertPresetRequest,
+        },
     },
-    redis::lobby_repo,
+    redis::{lobby_repo, pubsub},
     services::match_service,
     state::AppState,
 };
@@ -50,6 +53,18 @@ async fn join_lobby(
 ) -> Result<(StatusCode, Json<JoinLobbyResponse>), AppError> {
     let mut conn = state.redis.clone();
     let res = lobby_repo::join_lobby(&mut conn, req).await?;
+    let count = lobby_repo::list_players(&mut conn).await?.len();
+    let _ = pubsub::publish_event(
+        &mut conn,
+        GameEvent::LobbyUpdated {
+            action: format!(
+                "{} se pridružio lobiju ({})",
+                res.player.username, res.player.slot
+            ),
+            player_count: count,
+        },
+    )
+    .await;
     Ok((StatusCode::CREATED, Json(res)))
 }
 
@@ -71,6 +86,18 @@ async fn update_player(
     let mut conn = state.redis.clone();
     let auth = lobby_repo::authenticate_player(&headers, &mut conn).await?;
     let updated = lobby_repo::update_player(&mut conn, &id, &auth, req).await?;
+    let count = lobby_repo::list_players(&mut conn).await?.len();
+    let _ = pubsub::publish_event(
+        &mut conn,
+        GameEvent::LobbyUpdated {
+            action: format!(
+                "{} ažurirao profil (ready={})",
+                updated.username, updated.ready
+            ),
+            player_count: count,
+        },
+    )
+    .await;
     Ok(Json(updated))
 }
 
@@ -82,6 +109,15 @@ async fn delete_player(
     let mut conn = state.redis.clone();
     let auth = lobby_repo::authenticate_player(&headers, &mut conn).await?;
     lobby_repo::delete_player(&mut conn, &id, &auth).await?;
+    let count = lobby_repo::list_players(&mut conn).await?.len();
+    let _ = pubsub::publish_event(
+        &mut conn,
+        GameEvent::LobbyUpdated {
+            action: format!("{} napustio lobi", auth.username),
+            player_count: count,
+        },
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 

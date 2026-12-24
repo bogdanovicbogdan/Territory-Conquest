@@ -1,9 +1,14 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use neo4rs::query;
 use redis::AsyncCommands;
 
 use crate::{
-    error::AppError, models::lobby::MatchStateDto, neo4j::seed, redis::lobby_repo, state::AppState,
+    error::AppError,
+    models::{events::GameEvent, lobby::MatchStateDto},
+    neo4j::seed,
+    redis::{lobby_repo, pubsub},
+    state::AppState,
 };
 
 fn now_ms() -> u64 {
@@ -89,6 +94,16 @@ pub async fn start_match(state: &AppState) -> Result<MatchStateDto, AppError> {
         let _: () = conn.zadd("lb:match:fields", &p.id, 3_i64).await?;
     }
 
+    let _ = pubsub::publish_event(
+        &mut conn,
+        GameEvent::MatchStarted {
+            preset_id: preset.id.clone(),
+            match_duration_sec: preset.match_duration_sec,
+            supply_tick_sec: preset.supply_tick_sec,
+        },
+    )
+    .await;
+
     lobby_repo::get_match_state(&mut conn).await
 }
 
@@ -114,5 +129,98 @@ pub async fn reset_match(state: &AppState) -> Result<MatchStateDto, AppError> {
     conn.hset::<_, _, _, ()>("match:state", "status", "lobby")
         .await?;
 
+    let _ = pubsub::publish_event(&mut conn, GameEvent::MatchReset).await;
+
     lobby_repo::get_match_state(&mut conn).await
+}
+
+pub async fn check_capital_victory(state: &AppState) -> Result<(), AppError> {
+    let mut conn = state.redis.clone();
+    let match_state = lobby_repo::get_match_state(&mut conn).await?;
+    if match_state.status != "running" {
+        return Ok(());
+    }
+
+    let mut res = state
+        .neo4j
+        .execute(query(
+            "MATCH (cap:Field:Capital) \
+             OPTIONAL MATCH (p:Player)-[:CONTROLS]->(cap) \
+             RETURN cap.id AS capId, p.id AS ownerId, p.username AS ownerName",
+        ))
+        .await?;
+
+    let mut owner_id: Option<String> = None;
+    let mut owner_name: Option<String> = None;
+    let mut cap_ids = Vec::new();
+
+    while let Some(row) = res.next().await? {
+        let cap_id: String = row.get("capId")?;
+        let oid: Option<String> = row.get("ownerId").ok();
+        let oname: Option<String> = row.get("ownerName").ok();
+        cap_ids.push(cap_id);
+
+        let Some(oid) = oid else {
+            return Ok(());
+        };
+        match &owner_id {
+            None => {
+                owner_id = Some(oid);
+                owner_name = oname;
+            }
+            Some(existing) if existing == &oid => {}
+            Some(_) => return Ok(()),
+        }
+    }
+
+    if cap_ids.is_empty() || owner_id.is_none() {
+        return Ok(());
+    }
+
+    for cap_id in cap_ids {
+        let locked: bool = conn.exists(format!("lock:field:{cap_id}")).await?;
+        if locked {
+            return Ok(());
+        }
+    }
+
+    finalize_match(
+        &mut conn,
+        owner_id,
+        owner_name,
+        "Dominacija svih prestonica".to_string(),
+    )
+    .await
+}
+
+pub async fn finalize_match(
+    conn: &mut redis::aio::MultiplexedConnection,
+    winner_id: Option<String>,
+    winner_name: Option<String>,
+    reason: String,
+) -> Result<(), AppError> {
+    redis::cmd("HSET")
+        .arg("match:state")
+        .arg("status")
+        .arg("finished")
+        .arg("winner_id")
+        .arg(winner_id.as_deref().unwrap_or(""))
+        .arg("winner_name")
+        .arg(winner_name.as_deref().unwrap_or(""))
+        .arg("win_reason")
+        .arg(&reason)
+        .query_async::<()>(conn)
+        .await?;
+
+    let _ = pubsub::publish_event(
+        conn,
+        GameEvent::MatchEnded {
+            winner_id,
+            winner_name,
+            reason,
+        },
+    )
+    .await;
+
+    Ok(())
 }
