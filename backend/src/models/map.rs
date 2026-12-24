@@ -124,3 +124,32 @@ pub struct LeaderboardResponse {
     pub match_fields: Vec<MatchLeaderboardEntry>,
     pub global_capitals: Vec<GlobalLeaderboardEntry>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarchRequest {
+    pub from_id: String,
+    pub to_id: String,
+    pub troops: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarchAcceptedResponse {
+    pub march_id: String,
+    pub from_id: String,
+    pub to_id: String,
+    pub path: Vec<String>,
+    pub total_cost: f64,
+    pub troops: i64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoutePreview {
+    pub mode: String,
+    pub from_id: String,
+    pub to_id: String,
+    pub field_ids: Vec<String>,
+    pub total_cost: f64,
+    pub estimated_duration_ms: u64,
+    pub reachable: bool,
+}

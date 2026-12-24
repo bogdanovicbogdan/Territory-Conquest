@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
 use redis::AsyncCommands;
+use serde::Deserialize;
 
 use crate::{
     error::AppError,
@@ -14,14 +15,22 @@ use crate::{
         events::GameEvent,
         map::{
             AttackAcceptedResponse, AttackRequest, BuildRequest, BuildResponse, DemolishRequest,
-            DemolishResponse, GameMapSnapshot, LeaderboardResponse,
+            DemolishResponse, GameMapSnapshot, LeaderboardResponse, MarchAcceptedResponse,
+            MarchRequest, RoutePreview,
         },
     },
-    neo4j::map_repo,
+    neo4j::{algo_repo, map_repo},
     redis::{game_state, lobby_repo, pubsub},
     services::combat_service,
     state::AppState,
 };
+
+#[derive(Debug, Deserialize)]
+struct ShortestPathQuery {
+    from: String,
+    to: String,
+    mode: Option<String>,
+}
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -29,6 +38,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/game/build", post(build_handler))
         .route("/api/game/demolish", post(demolish_handler))
         .route("/api/game/attack", post(attack_handler))
+        .route("/api/game/march", post(march_handler))
+        .route("/api/game/shortest-path", get(shortest_path_handler))
         .route("/api/game/leaderboard", get(leaderboard_handler))
 }
 
@@ -136,4 +147,62 @@ async fn leaderboard_handler(
     let mut conn = state.redis.clone();
     let lb = game_state::get_leaderboards(&mut conn, &state.neo4j).await?;
     Ok(Json(lb))
+}
+
+async fn march_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<MarchRequest>,
+) -> Result<(StatusCode, Json<MarchAcceptedResponse>), AppError> {
+    let mut conn = state.redis.clone();
+    let player = lobby_repo::authenticate_player(&headers, &mut conn).await?;
+    let res = combat_service::launch_march(state, player, req).await?;
+    Ok((StatusCode::ACCEPTED, Json(res)))
+}
+
+async fn shortest_path_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<ShortestPathQuery>,
+) -> Result<Json<RoutePreview>, AppError> {
+    let mut conn = state.redis.clone();
+    let player = lobby_repo::authenticate_player(&headers, &mut conn).await?;
+    let mode = q.mode.unwrap_or_else(|| "transport".to_string());
+
+    let path_res = match mode.as_str() {
+        "attack" => {
+            algo_repo::find_tactical_attack_path(&state.neo4j, &player.id, &q.from, &q.to).await?
+        }
+        _ => algo_repo::find_transport_path(&state.neo4j, &player.id, &q.from, &q.to).await?,
+    };
+
+    let preview = match path_res {
+        Some((field_ids, total_cost)) => {
+            let estimated_duration_ms = if mode == "attack" {
+                0
+            } else {
+                ((total_cost * 800.0).round() as u64).clamp(1500, 6000)
+            };
+            RoutePreview {
+                mode,
+                from_id: q.from,
+                to_id: q.to,
+                field_ids,
+                total_cost,
+                estimated_duration_ms,
+                reachable: true,
+            }
+        }
+        None => RoutePreview {
+            mode,
+            from_id: q.from,
+            to_id: q.to,
+            field_ids: Vec::new(),
+            total_cost: 0.0,
+            estimated_duration_ms: 0,
+            reachable: false,
+        },
+    };
+
+    Ok(Json(preview))
 }

@@ -10,9 +10,9 @@ use crate::{
     models::{
         events::GameEvent,
         lobby::PlayerProfile,
-        map::{AttackAcceptedResponse, AttackRequest},
+        map::{AttackAcceptedResponse, AttackRequest, MarchAcceptedResponse, MarchRequest},
     },
-    neo4j::{map_repo, seed::sync_field_edge_weights},
+    neo4j::{algo_repo, map_repo, seed::sync_field_edge_weights},
     redis::{game_state, lobby_repo, lua, pubsub},
     services::match_service,
     state::AppState,
@@ -463,5 +463,203 @@ async fn sync_all_players_isolation(state: &AppState) -> Result<(), AppError> {
         }
         game_state::sync_isolation_markers(&mut conn, &connected, &owned_all).await?;
     }
+    Ok(())
+}
+
+pub async fn launch_march(
+    state: Arc<AppState>,
+    player: PlayerProfile,
+    req: MarchRequest,
+) -> Result<MarchAcceptedResponse, AppError> {
+    if req.troops < 1 {
+        return Err(AppError::bad_request(
+            "INVALID_TROOPS",
+            "Broj trupa za transport mora biti najmanje 1.",
+        ));
+    }
+    if req.from_id == req.to_id {
+        return Err(AppError::bad_request(
+            "SAME_FIELD",
+            "Polazno i odredišno polje ne mogu biti isto polje.",
+        ));
+    }
+
+    let mut conn = state.redis.clone();
+    let match_state = lobby_repo::get_match_state(&mut conn).await?;
+    if match_state.status != "running" {
+        return Err(AppError::conflict(
+            "MATCH_NOT_RUNNING",
+            "Transport trupa je moguć samo dok je partija u toku.",
+            None,
+        ));
+    }
+
+    let lock_pttl: i64 = conn.pttl(format!("lock:field:{}", req.from_id)).await?;
+    if lock_pttl > 0 {
+        return Err(AppError::conflict(
+            "SOURCE_UNDER_ATTACK",
+            "Ne možeš slati trupe sa polja koje je trenutno pod napadom.",
+            Some(lock_pttl),
+        ));
+    }
+
+    let path_res =
+        algo_repo::find_transport_path(&state.neo4j, &player.id, &req.from_id, &req.to_id).await?;
+
+    let Some((path, total_cost)) = path_res else {
+        return Err(AppError::bad_request(
+            "NO_CONTROLLED_PATH",
+            "Ne postoji bezbedan put isključivo kroz tvoja polja između izabranih polja.",
+        ));
+    };
+
+    let mut deduct_res = state
+        .neo4j
+        .execute(
+            query(
+                "MATCH (p:Player {id: $playerId})-[:CONTROLS]->(from:Field {id: $fromId}) \
+                 WHERE from.troops >= $troops \
+                 SET from.troops = from.troops - $troops \
+                 RETURN from.troops AS remaining",
+            )
+            .param("playerId", player.id.as_str())
+            .param("fromId", req.from_id.as_str())
+            .param("troops", req.troops),
+        )
+        .await?;
+
+    if deduct_res.next().await?.is_none() {
+        return Err(AppError::bad_request(
+            "INSUFFICIENT_TROOPS",
+            "Nedovoljno trupa na polaznom polju.",
+        ));
+    }
+    let _ = sync_field_edge_weights(&state.neo4j, &req.from_id).await;
+
+    let duration_ms = ((total_cost * 800.0).round() as u64).clamp(1500, 6000);
+    let march_id = Uuid::new_v4().to_string();
+
+    let _ = pubsub::publish_event(
+        &mut conn,
+        GameEvent::TroopsMarching {
+            march_id: march_id.clone(),
+            player_id: player.id.clone(),
+            player_name: player.username.clone(),
+            from_id: req.from_id.clone(),
+            to_id: req.to_id.clone(),
+            path: path.clone(),
+            troops: req.troops,
+            duration_ms,
+        },
+    )
+    .await;
+
+    let state_bg = Arc::clone(&state);
+    let player_id_bg = player.id.clone();
+    let from_bg = req.from_id.clone();
+    let to_bg = req.to_id.clone();
+    let path_bg = path.clone();
+    let march_bg = march_id.clone();
+    let troops_bg = req.troops;
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(duration_ms)).await;
+        if let Err(err) = resolve_march(
+            state_bg,
+            player_id_bg,
+            from_bg,
+            to_bg,
+            path_bg,
+            march_bg,
+            troops_bg,
+        )
+        .await
+        {
+            tracing::error!(error = ?err, "Failed to resolve troop march");
+        }
+    });
+
+    Ok(MarchAcceptedResponse {
+        march_id,
+        from_id: req.from_id,
+        to_id: req.to_id,
+        path,
+        total_cost,
+        troops: req.troops,
+        duration_ms,
+    })
+}
+
+async fn resolve_march(
+    state: Arc<AppState>,
+    player_id: String,
+    from_id: String,
+    to_id: String,
+    path: Vec<String>,
+    march_id: String,
+    troops: i64,
+) -> Result<(), AppError> {
+    let mut conn = state.redis.clone();
+    let match_state = lobby_repo::get_match_state(&mut conn).await?;
+    if match_state.status != "running" {
+        return Ok(());
+    }
+
+    let mut owned_res = state
+        .neo4j
+        .execute(
+            query(
+                "MATCH (p:Player {id: $playerId})-[:CONTROLS]->(f:Field) \
+                 WHERE f.id IN $path \
+                 RETURN f.id AS id",
+            )
+            .param("playerId", player_id.as_str())
+            .param("path", path.clone()),
+        )
+        .await?;
+
+    let mut owned_on_path = std::collections::HashSet::new();
+    while let Some(row) = owned_res.next().await? {
+        if let Ok(id) = row.get::<String>("id") {
+            owned_on_path.insert(id);
+        }
+    }
+
+    let landed_id = path
+        .iter()
+        .skip_while(|id| !owned_on_path.contains(*id))
+        .take_while(|id| owned_on_path.contains(*id))
+        .last()
+        .cloned();
+
+    if let Some(ref target_id) = landed_id {
+        state
+            .neo4j
+            .run(
+                query(
+                    "MATCH (p:Player {id: $playerId})-[:CONTROLS]->(f:Field {id: $fieldId}) \
+                     SET f.troops = f.troops + $troops",
+                )
+                .param("playerId", player_id.as_str())
+                .param("fieldId", target_id.as_str())
+                .param("troops", troops),
+            )
+            .await?;
+        let _ = sync_field_edge_weights(&state.neo4j, target_id).await;
+    }
+
+    let _ = pubsub::publish_event(
+        &mut conn,
+        GameEvent::TroopsArrived {
+            march_id,
+            player_id,
+            from_id,
+            to_id,
+            landed_id,
+            troops,
+        },
+    )
+    .await;
+
     Ok(())
 }

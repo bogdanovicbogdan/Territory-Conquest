@@ -33,9 +33,16 @@ async fn clear_match_redis_keys(
             let _: () = conn.del(keys).await?;
         }
     }
+
     let _: () = conn
-        .del(vec!["match:timer", "supply:next_tick", "lb:match:fields"])
+        .del(vec![
+            "match:timer",
+            "supply:next_tick",
+            "supply:tick_count",
+            "lb:match:fields",
+        ])
         .await?;
+
     Ok(())
 }
 
@@ -113,12 +120,7 @@ pub async fn reset_match(state: &AppState) -> Result<MatchStateDto, AppError> {
     seed::clear_neo4j(&state.neo4j).await?;
     clear_match_redis_keys(&mut conn).await?;
 
-    let players = lobby_repo::list_players(&mut conn).await?;
-    for p in players {
-        let _: () = conn
-            .hset(format!("player:{}", p.id), "ready", "false")
-            .await?;
-    }
+    lobby_repo::clear_all_players(&mut conn).await?;
 
     let _: () = conn
         .hdel(
@@ -211,6 +213,8 @@ pub async fn finalize_match(
         .arg(&reason)
         .query_async::<()>(conn)
         .await?;
+
+    lobby_repo::clear_all_players(conn).await?;
 
     let _ = pubsub::publish_event(
         conn,

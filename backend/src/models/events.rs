@@ -80,7 +80,7 @@ pub enum GameEvent {
         player_id: String,
         from_id: String,
         to_id: String,
-        returned: bool,
+        landed_id: Option<String>,
         troops: i64,
     },
     SupplyTickProcessed {

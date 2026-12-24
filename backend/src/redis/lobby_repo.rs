@@ -470,6 +470,17 @@ pub async fn delete_player(
     Ok(())
 }
 
+pub async fn clear_all_players(conn: &mut MultiplexedConnection) -> Result<(), AppError> {
+    for pattern in ["player:*", "session:*"] {
+        let keys: Vec<String> = redis::cmd("KEYS").arg(pattern).query_async(conn).await?;
+        if !keys.is_empty() {
+            let _: () = conn.del(keys).await?;
+        }
+    }
+    let _: () = conn.del("lobby:players").await?;
+    Ok(())
+}
+
 pub async fn list_presets(conn: &mut MultiplexedConnection) -> Result<Vec<GamePreset>, AppError> {
     let ids: Vec<String> = conn.smembers("presets").await?;
     let mut presets = Vec::new();

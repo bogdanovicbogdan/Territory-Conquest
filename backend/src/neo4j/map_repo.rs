@@ -85,7 +85,7 @@ pub async fn get_map_snapshot(
              OPTIONAL MATCH (owner:Player)-[:CONTROLS]->(f) \
              OPTIONAL MATCH (f)-[:HAS_BUILDING]->(b:Building) \
              OPTIONAL MATCH (f)-[:BORDERS]->(nbr:Field) \
-             RETURN f.id AS id, f.name AS name, f.q AS q, f.r AS r, \
+             RETURN f.id AS id, f.name AS name, toString(f.q) AS qStr, toString(f.r) AS rStr, \
                     r.id AS regionId, f.terrain AS terrain, f.terrain_cost AS terrainCost, \
                     f.troops AS troops, labels(f) AS labels, \
                     owner.id AS ownerId, owner.slot AS ownerSlot, owner.color AS ownerColor, owner.username AS ownerName, \
@@ -102,8 +102,8 @@ pub async fn get_map_snapshot(
     while let Some(row) = f_res.next().await? {
         let id: String = row.get("id")?;
         let name: String = row.get("name")?;
-        let q: i64 = row.get("q")?;
-        let r: i64 = row.get("r")?;
+        let q: i32 = row.get::<String>("qStr")?.parse().unwrap_or(0);
+        let r: i32 = row.get::<String>("rStr")?.parse().unwrap_or(0);
         let region_id: String = row.get("regionId")?;
         let terrain: String = row.get("terrain")?;
         let terrain_cost: i64 = row.get("terrainCost")?;
@@ -165,8 +165,8 @@ pub async fn get_map_snapshot(
         fields.push(FieldDto {
             id,
             name,
-            q: q as i32,
-            r: r as i32,
+            q,
+            r,
             region_id,
             terrain,
             terrain_cost,

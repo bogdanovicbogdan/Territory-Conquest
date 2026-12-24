@@ -13,6 +13,7 @@ use territory_conquest::{
     models::HealthResponse,
     redis::{lobby_repo, pubsub},
     routes::{game_routes, lobby_routes, ws},
+    services::supply_worker,
     state::AppState,
 };
 
@@ -61,6 +62,8 @@ async fn main() -> anyhow::Result<()> {
         events_tx,
         config: config.clone(),
     });
+
+    supply_worker::start_supply_worker(Arc::clone(&state));
 
     let cors = CorsLayer::new()
         .allow_origin(Any)
