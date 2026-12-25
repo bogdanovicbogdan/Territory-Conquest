@@ -8,7 +8,10 @@ use crate::{
     error::AppError,
     models::{
         lobby::{MatchStateDto, PlayerProfile},
-        map::{BuildResponse, BuildingDto, DemolishResponse, FieldDto, GameMapSnapshot, RegionDto},
+        map::{
+            BuildResponse, BuildingDto, DemolishResponse, FieldDto, GameMapSnapshot, HexCoord,
+            RegionDto,
+        },
     },
     neo4j::seed::{LAKES, sync_field_edge_weights},
 };
@@ -246,12 +249,27 @@ pub async fn get_map_snapshot(
         });
     }
 
+    let mut l_res = graph
+        .execute(query(
+            "MATCH (l:Lake) RETURN toString(l.q) AS qStr, toString(l.r) AS rStr ORDER BY l.q, l.r",
+        ))
+        .await?;
+    let mut lakes = Vec::new();
+    while let Some(row) = l_res.next().await? {
+        let q: i32 = row.get::<String>("qStr")?.parse().unwrap_or(0);
+        let r: i32 = row.get::<String>("rStr")?.parse().unwrap_or(0);
+        lakes.push(HexCoord { q, r });
+    }
+    if lakes.is_empty() {
+        lakes = LAKES.to_vec();
+    }
+
     Ok(GameMapSnapshot {
         match_state,
         players,
         regions,
         fields,
-        lakes: LAKES.to_vec(),
+        lakes,
     })
 }
 

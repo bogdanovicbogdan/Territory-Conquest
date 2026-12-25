@@ -11,6 +11,7 @@ use territory_conquest::{
     config::AppConfig,
     error::AppError,
     models::HealthResponse,
+    neo4j::seed,
     redis::{lobby_repo, pubsub},
     routes::{game_routes, lobby_routes, ws},
     services::supply_worker,
@@ -40,6 +41,10 @@ async fn main() -> anyhow::Result<()> {
     let neo4j = Graph::connect(neo4j_config)
         .await
         .context("Failed to connect to Neo4j")?;
+
+    seed::ensure_map_topology(&neo4j)
+        .await
+        .context("Failed to initialize map topology in Neo4j")?;
 
     let redis_client =
         redis::Client::open(config.redis_url.as_str()).context("Failed to create Redis client")?;

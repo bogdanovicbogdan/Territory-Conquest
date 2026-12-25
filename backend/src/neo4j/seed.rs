@@ -649,18 +649,7 @@ pub fn build_border_pairs() -> Vec<(&'static str, &'static str)> {
     pairs
 }
 
-pub async fn clear_neo4j(graph: &Graph) -> Result<(), AppError> {
-    graph.run(query("MATCH (n) DETACH DELETE n")).await?;
-    Ok(())
-}
-
-pub async fn seed_match(
-    graph: &Graph,
-    players: &[PlayerProfile],
-    preset: &GamePreset,
-) -> Result<(), AppError> {
-    clear_neo4j(graph).await?;
-
+pub async fn ensure_map_topology(graph: &Graph) -> Result<(), AppError> {
     let _ = graph
         .run(query(
             "CREATE CONSTRAINT field_id_unique IF NOT EXISTS FOR (f:Field) REQUIRE f.id IS UNIQUE",
@@ -668,9 +657,52 @@ pub async fn seed_match(
         .await;
     let _ = graph
         .run(query(
+            "CREATE CONSTRAINT region_id_unique IF NOT EXISTS FOR (r:Region) REQUIRE r.id IS UNIQUE",
+        ))
+        .await;
+    let _ = graph
+        .run(query(
             "CREATE CONSTRAINT player_id_unique IF NOT EXISTS FOR (p:Player) REQUIRE p.id IS UNIQUE",
         ))
         .await;
+
+    let mut existing_res = graph
+        .execute(query(
+            "MATCH (f:Field) WHERE f.base_neutral_troops IS NOT NULL RETURN count(f) AS cnt",
+        ))
+        .await?;
+    let existing_count: i64 = match existing_res.next().await? {
+        Some(row) => row.get("cnt").unwrap_or(0),
+        None => 0,
+    };
+
+    if existing_count > 0 {
+        let mut lake_res = graph
+            .execute(query("MATCH (l:Lake) RETURN count(l) AS cnt"))
+            .await?;
+        let lake_count: i64 = match lake_res.next().await? {
+            Some(row) => row.get("cnt").unwrap_or(0),
+            None => 0,
+        };
+        if lake_count == 0 {
+            for lake in LAKES {
+                graph
+                    .run(
+                        query("CREATE (:Lake {q: $q, r: $r})")
+                            .param("q", lake.q as i64)
+                            .param("r", lake.r as i64),
+                    )
+                    .await?;
+            }
+        }
+        return Ok(());
+    }
+
+    graph
+        .run(query(
+            "MATCH (n) WHERE n:Field OR n:Region OR n:Player OR n:Building OR n:Lake DETACH DELETE n",
+        ))
+        .await?;
 
     for r in REGIONS {
         graph
@@ -686,60 +718,34 @@ pub async fn seed_match(
             .await?;
     }
 
-    for p in players {
+    for lake in LAKES {
         graph
             .run(
-                query(
-                    "CREATE (:Player {id: $id, username: $username, color: $color, slot: $slot})",
-                )
-                .param("id", p.id.as_str())
-                .param("username", p.username.as_str())
-                .param("color", p.color.as_str())
-                .param("slot", p.slot.as_str()),
+                query("CREATE (:Lake {q: $q, r: $r})")
+                    .param("q", lake.q as i64)
+                    .param("r", lake.r as i64),
             )
             .await?;
     }
 
-    let primary_starter_troops = (preset.starting_troops - 4).max(8);
-    let secondary_starter_troops = 4_i64;
-
     for f in FIELDS {
-        let mut owner: Option<&PlayerProfile> = None;
-        let mut is_capital = false;
-        let mut troops = f.base_neutral_troops;
-
-        if let Some(corner) = f.spawn_corner {
-            if let Some(player) = players.get(corner) {
-                owner = Some(player);
-                is_capital = true;
-                troops = preset.starting_troops;
-            }
-        } else if let Some((corner, is_primary)) = f.starter_for {
-            if let Some(player) = players.get(corner) {
-                owner = Some(player);
-                troops = if is_primary {
-                    primary_starter_troops
-                } else {
-                    secondary_starter_troops
-                };
-            }
-        }
-
-        let owner_slot = owner.map(|p| p.slot.as_str()).unwrap_or("Neutral");
+        let spawn_corner = f.spawn_corner.map(|c| c as i64).unwrap_or(-1);
+        let (starter_corner, starter_primary) = match f.starter_for {
+            Some((c, is_primary)) => (c as i64, is_primary),
+            None => (-1, false),
+        };
 
         let cypher = "\
             MATCH (reg:Region {id: $regionId}) \
-            CREATE (f:Field { \
+            CREATE (f:Field:Neutral { \
                 id: $id, name: $name, q: $q, r: $r, \
-                terrain: $terrain, terrain_cost: $terrainCost, troops: $troops \
+                terrain: $terrain, terrain_cost: $terrainCost, \
+                base_neutral_troops: $baseNeutralTroops, \
+                troops: $baseNeutralTroops \
             })-[:IN_REGION]->(reg) \
             FOREACH (_ IN CASE WHEN $isCity THEN [1] ELSE [] END | SET f:City) \
-            FOREACH (_ IN CASE WHEN $isCapital THEN [1] ELSE [] END | SET f:Capital) \
-            FOREACH (_ IN CASE WHEN $slot = 'Neutral' THEN [1] ELSE [] END | SET f:Neutral) \
-            FOREACH (_ IN CASE WHEN $slot = 'P1' THEN [1] ELSE [] END | SET f:P1) \
-            FOREACH (_ IN CASE WHEN $slot = 'P2' THEN [1] ELSE [] END | SET f:P2) \
-            FOREACH (_ IN CASE WHEN $slot = 'P3' THEN [1] ELSE [] END | SET f:P3) \
-            FOREACH (_ IN CASE WHEN $slot = 'P4' THEN [1] ELSE [] END | SET f:P4)";
+            FOREACH (_ IN CASE WHEN $spawnCorner >= 0 THEN [1] ELSE [] END | SET f.spawn_corner = $spawnCorner) \
+            FOREACH (_ IN CASE WHEN $starterCorner >= 0 THEN [1] ELSE [] END | SET f.starter_corner = $starterCorner, f.starter_primary = $starterPrimary)";
 
         graph
             .run(
@@ -751,25 +757,13 @@ pub async fn seed_match(
                     .param("r", f.r as i64)
                     .param("terrain", f.terrain.as_str())
                     .param("terrainCost", f.terrain.cost())
-                    .param("troops", troops)
+                    .param("baseNeutralTroops", f.base_neutral_troops)
                     .param("isCity", f.is_city)
-                    .param("isCapital", is_capital)
-                    .param("slot", owner_slot),
+                    .param("spawnCorner", spawn_corner)
+                    .param("starterCorner", starter_corner)
+                    .param("starterPrimary", starter_primary),
             )
             .await?;
-
-        if let Some(player) = owner {
-            graph
-                .run(
-                    query(
-                        "MATCH (p:Player {id: $playerId}), (f:Field {id: $fieldId}) \
-                         CREATE (p)-[:CONTROLS {captured_at: timestamp()}]->(f)",
-                    )
-                    .param("playerId", player.id.as_str())
-                    .param("fieldId", f.id),
-                )
-                .await?;
-        }
     }
 
     let pairs = build_border_pairs();
@@ -793,6 +787,85 @@ pub async fn seed_match(
             .param("pairs", pairs_cypher_list),
         )
         .await?;
+
+    sync_all_edge_weights(graph).await?;
+
+    Ok(())
+}
+
+pub async fn reset_match_state(graph: &Graph) -> Result<(), AppError> {
+    ensure_map_topology(graph).await?;
+
+    graph
+        .run(query(
+            "MATCH (n) WHERE n:Player OR n:Building DETACH DELETE n",
+        ))
+        .await?;
+
+    graph
+        .run(query(
+            "MATCH (f:Field) \
+             REMOVE f:Capital:P1:P2:P3:P4 \
+             SET f:Neutral, f.troops = coalesce(f.base_neutral_troops, 0)",
+        ))
+        .await?;
+
+    sync_all_edge_weights(graph).await?;
+
+    Ok(())
+}
+
+pub async fn seed_match(
+    graph: &Graph,
+    players: &[PlayerProfile],
+    preset: &GamePreset,
+) -> Result<(), AppError> {
+    reset_match_state(graph).await?;
+
+    let primary_starter_troops = (preset.starting_troops - 4).max(8);
+    let secondary_starter_troops = 4_i64;
+
+    for (corner, p) in players.iter().enumerate() {
+        graph
+            .run(
+                query(
+                    "CREATE (:Player {id: $id, username: $username, color: $color, slot: $slot})",
+                )
+                .param("id", p.id.as_str())
+                .param("username", p.username.as_str())
+                .param("color", p.color.as_str())
+                .param("slot", p.slot.as_str()),
+            )
+            .await?;
+
+        graph
+            .run(
+                query(
+                    "MATCH (p:Player {id: $playerId}) \
+                     MATCH (f:Field) \
+                     WHERE f.spawn_corner = $corner OR f.starter_corner = $corner \
+                     REMOVE f:Neutral:P1:P2:P3:P4:Capital \
+                     SET f.troops = CASE \
+                         WHEN f.spawn_corner = $corner THEN $capitalTroops \
+                         WHEN coalesce(f.starter_primary, false) THEN $primaryTroops \
+                         ELSE $secondaryTroops \
+                     END \
+                     FOREACH (_ IN CASE WHEN f.spawn_corner = $corner THEN [1] ELSE [] END | SET f:Capital) \
+                     FOREACH (_ IN CASE WHEN $slot = 'P1' THEN [1] ELSE [] END | SET f:P1) \
+                     FOREACH (_ IN CASE WHEN $slot = 'P2' THEN [1] ELSE [] END | SET f:P2) \
+                     FOREACH (_ IN CASE WHEN $slot = 'P3' THEN [1] ELSE [] END | SET f:P3) \
+                     FOREACH (_ IN CASE WHEN $slot = 'P4' THEN [1] ELSE [] END | SET f:P4) \
+                     CREATE (p)-[:CONTROLS {captured_at: timestamp()}]->(f)",
+                )
+                .param("playerId", p.id.as_str())
+                .param("corner", corner as i64)
+                .param("capitalTroops", preset.starting_troops)
+                .param("primaryTroops", primary_starter_troops)
+                .param("secondaryTroops", secondary_starter_troops)
+                .param("slot", p.slot.as_str()),
+            )
+            .await?;
+    }
 
     sync_all_edge_weights(graph).await?;
 

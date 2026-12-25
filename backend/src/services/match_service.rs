@@ -97,8 +97,18 @@ pub async fn start_match(state: &AppState) -> Result<MatchStateDto, AppError> {
     conn.set_ex::<_, _, ()>("supply:next_tick", "1", preset.supply_tick_sec)
         .await?;
 
-    for p in &players {
-        let _: () = conn.zadd("lb:match:fields", &p.id, 3_i64).await?;
+    let mut count_res = state
+        .neo4j
+        .execute(query(
+            "MATCH (p:Player) \
+             OPTIONAL MATCH (p)-[:CONTROLS]->(f:Field) \
+             RETURN p.id AS id, count(f) AS cnt",
+        ))
+        .await?;
+    while let Some(row) = count_res.next().await? {
+        let pid: String = row.get("id")?;
+        let cnt: i64 = row.get("cnt").unwrap_or(0);
+        let _: () = conn.zadd("lb:match:fields", pid, cnt).await?;
     }
 
     let _ = pubsub::publish_event(
@@ -117,7 +127,7 @@ pub async fn start_match(state: &AppState) -> Result<MatchStateDto, AppError> {
 pub async fn reset_match(state: &AppState) -> Result<MatchStateDto, AppError> {
     let mut conn = state.redis.clone();
 
-    seed::clear_neo4j(&state.neo4j).await?;
+    seed::reset_match_state(&state.neo4j).await?;
     clear_match_redis_keys(&mut conn).await?;
 
     lobby_repo::clear_all_players(&mut conn).await?;
